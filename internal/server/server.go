@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // Server 文件共享服务器
@@ -17,10 +18,12 @@ type Server struct {
 
 // FileInfo 文件信息
 type FileInfo struct {
-	Name    string // 文件名
-	Size    string // 文件大小（格式化后）
-	ModTime string // 修改时间
-	IsDir   bool   // 是否为目录
+	Name        string // 文件名
+	Size        string // 文件大小（格式化后）
+	SizeBytes   int64  // 文件大小（字节，用于排序）
+	ModTime     string // 修改时间（格式化后）
+	ModTimeUnix int64  // 修改时间（Unix 时间戳，用于排序）
+	IsDir       bool   // 是否为目录
 }
 
 // New 创建新的服务器实例
@@ -96,16 +99,53 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 
 		files = append(files, FileInfo{
-			Name:    entry.Name(),
-			Size:    formatSize(info.Size()),
-			ModTime: info.ModTime().Format("2006-01-02 15:04:05"),
-			IsDir:   entry.IsDir(),
+			Name:        entry.Name(),
+			Size:        formatSize(info.Size()),
+			SizeBytes:   info.Size(),
+			ModTime:     info.ModTime().Format("2006-01-02 15:04:05"),
+			ModTimeUnix: info.ModTime().Unix(),
+			IsDir:       entry.IsDir(),
 		})
 	}
 
+	// 解析排序参数
+	sortField := r.URL.Query().Get("sort")
+	sortOrder := r.URL.Query().Get("order")
+
+	// 默认按修改时间降序（最新在前）
+	if sortField == "" {
+		sortField = "time"
+	}
+	if sortOrder == "" {
+		sortOrder = "desc"
+	}
+
+	// 执行排序
+	sort.SliceStable(files, func(i, j int) bool {
+		// 目录始终排在文件前面
+		if files[i].IsDir != files[j].IsDir {
+			return files[i].IsDir
+		}
+
+		var less bool
+		switch sortField {
+		case "size":
+			less = files[i].SizeBytes < files[j].SizeBytes
+		default: // "time"
+			less = files[i].ModTimeUnix < files[j].ModTimeUnix
+		}
+
+		if sortOrder == "desc" {
+			return !less
+		}
+		return less
+	})
+
 	data := TemplateData{
-		Dir:   s.dir,
-		Files: files,
+		Dir:       s.dir,
+		Files:     files,
+		SortField: sortField,
+		SortOrder: sortOrder,
 	}
 
 	renderIndex(w, data)
