@@ -1,29 +1,45 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"sort"
+	"strings"
 )
+
+var errPathForbidden = errors.New("path is outside the shared directory")
 
 // Server 文件共享服务器
 type Server struct {
-	dir  string // 共享目录路径
-	port int    // 监听端口
+	dir      string // 共享目录路径
+	rootPath string // 共享目录解析符号链接后的真实路径
+	port     int    // 监听端口
 }
 
 // FileInfo 文件信息
 type FileInfo struct {
 	Name        string // 文件名
+	URL         string // 浏览或下载链接
 	Size        string // 文件大小（格式化后）
 	SizeBytes   int64  // 文件大小（字节，用于排序）
 	ModTime     string // 修改时间（格式化后）
 	ModTimeUnix int64  // 修改时间（Unix 时间戳，用于排序）
 	IsDir       bool   // 是否为目录
+}
+
+// Breadcrumb 路径导航项
+type Breadcrumb struct {
+	Name      string
+	URL       string
+	IsCurrent bool
 }
 
 // New 创建新的服务器实例
@@ -34,7 +50,20 @@ func New(dir string) (*Server, error) {
 		return nil, err
 	}
 
-	return &Server{dir: absDir}, nil
+	rootPath, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := os.Stat(rootPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("shared path is not a directory: %s", absDir)
+	}
+
+	return &Server{dir: absDir, rootPath: rootPath}, nil
 }
 
 // Start 启动 HTTP 服务器
@@ -70,7 +99,11 @@ func (s *Server) GetLocalIP() (string, error) {
 	if err != nil {
 		return "localhost", nil
 	}
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			slog.Debug("failed to close IP detection connection", "error", err)
+		}
+	}()
 
 	addr := conn.LocalAddr().(*net.UDPAddr)
 	return addr.IP.String(), nil
@@ -83,8 +116,24 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	currentPath, dirPath, err := s.resolveSharedPath(r.URL.Query().Get("path"))
+	if err != nil {
+		s.writePathError(w, r, err)
+		return
+	}
+
+	dirInfo, err := os.Stat(dirPath)
+	if err != nil {
+		s.writePathError(w, r, err)
+		return
+	}
+	if !dirInfo.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
 	// 读取目录内容
-	entries, err := os.ReadDir(s.dir)
+	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		http.Error(w, "Failed to read directory", http.StatusInternalServerError)
 		return
@@ -93,18 +142,31 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// 构建文件信息列表
 	var files []FileInfo
 	for _, entry := range entries {
-		info, err := entry.Info()
+		relPath := pathpkg.Join(currentPath, entry.Name())
+		_, entryPath, err := s.resolveSharedPath(relPath)
 		if err != nil {
 			continue
 		}
 
+		info, err := os.Stat(entryPath)
+		if err != nil {
+			continue
+		}
+
+		isDir := info.IsDir()
+		entryURL := buildDownloadURL(relPath)
+		if isDir {
+			entryURL = buildIndexURL(relPath, "", "")
+		}
+
 		files = append(files, FileInfo{
 			Name:        entry.Name(),
+			URL:         entryURL,
 			Size:        formatSize(info.Size()),
 			SizeBytes:   info.Size(),
 			ModTime:     info.ModTime().Format("2006-01-02 15:04:05"),
 			ModTimeUnix: info.ModTime().Unix(),
-			IsDir:       entry.IsDir(),
+			IsDir:       isDir,
 		})
 	}
 
@@ -142,10 +204,16 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	})
 
 	data := TemplateData{
-		Dir:       s.dir,
-		Files:     files,
-		SortField: sortField,
-		SortOrder: sortOrder,
+		CurrentPath: currentPath,
+		Breadcrumbs: buildBreadcrumbs(currentPath),
+		Files:       files,
+		SortField:   sortField,
+		SortOrder:   sortOrder,
+		SizeSortURL: buildIndexURL(currentPath, "size", nextSortOrder(sortField, sortOrder, "size")),
+		TimeSortURL: buildIndexURL(currentPath, "time", nextSortOrder(sortField, sortOrder, "time")),
+	}
+	if currentPath != "" {
+		data.ParentURL = buildIndexURL(pathpkg.Dir(currentPath), sortField, sortOrder)
 	}
 
 	renderIndex(w, data)
@@ -159,13 +227,19 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 安全处理：防止路径遍历攻击
-	cleanName := filepath.Base(filename)
-	filePath := filepath.Join(s.dir, cleanName)
+	relPath, filePath, err := s.resolveSharedPath(filename)
+	if err != nil {
+		s.writePathError(w, r, err)
+		return
+	}
 
 	// 检查文件是否存在
 	info, err := os.Stat(filePath)
-	if err != nil || info.IsDir() {
+	if err != nil {
+		s.writePathError(w, r, err)
+		return
+	}
+	if info.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
@@ -177,12 +251,106 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("file downloaded",
 		"client", clientIP,
-		"file", cleanName,
+		"file", relPath,
 	)
 
 	// 设置下载响应头并返回文件
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", cleanName))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
+		"filename": pathpkg.Base(relPath),
+	}))
 	http.ServeFile(w, r, filePath)
+}
+
+func (s *Server) resolveSharedPath(rawPath string) (string, string, error) {
+	if strings.ContainsRune(rawPath, '\x00') || strings.HasPrefix(rawPath, "/") {
+		return "", "", errPathForbidden
+	}
+
+	cleanPath := pathpkg.Clean(rawPath)
+	if cleanPath == "." {
+		cleanPath = ""
+	}
+	if cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
+		return "", "", errPathForbidden
+	}
+
+	candidate := filepath.Join(s.dir, filepath.FromSlash(cleanPath))
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", "", err
+	}
+
+	rootPath := s.rootPath
+	if rootPath == "" {
+		rootPath, err = filepath.EvalSymlinks(s.dir)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	relToRoot, err := filepath.Rel(rootPath, resolved)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
+		return "", "", errPathForbidden
+	}
+
+	return cleanPath, resolved, nil
+}
+
+func (s *Server) writePathError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, errPathForbidden):
+		http.Error(w, "Forbidden", http.StatusForbidden)
+	case errors.Is(err, os.ErrNotExist):
+		http.NotFound(w, r)
+	default:
+		http.Error(w, "Failed to access path", http.StatusInternalServerError)
+	}
+}
+
+func buildIndexURL(currentPath, sortField, sortOrder string) string {
+	values := url.Values{}
+	if currentPath != "" && currentPath != "." {
+		values.Set("path", currentPath)
+	}
+	if sortField != "" {
+		values.Set("sort", sortField)
+	}
+	if sortOrder != "" {
+		values.Set("order", sortOrder)
+	}
+	if len(values) == 0 {
+		return "/"
+	}
+	return "/?" + values.Encode()
+}
+
+func buildDownloadURL(relPath string) string {
+	return "/download?" + url.Values{"file": []string{relPath}}.Encode()
+}
+
+func buildBreadcrumbs(currentPath string) []Breadcrumb {
+	breadcrumbs := []Breadcrumb{{Name: "共享目录", URL: "/", IsCurrent: currentPath == ""}}
+	if currentPath == "" {
+		return breadcrumbs
+	}
+
+	parts := strings.Split(currentPath, "/")
+	for i, part := range parts {
+		path := strings.Join(parts[:i+1], "/")
+		breadcrumbs = append(breadcrumbs, Breadcrumb{
+			Name:      part,
+			URL:       buildIndexURL(path, "", ""),
+			IsCurrent: i == len(parts)-1,
+		})
+	}
+	return breadcrumbs
+}
+
+func nextSortOrder(currentField, currentOrder, targetField string) string {
+	if currentField == targetField && currentOrder == "desc" {
+		return "asc"
+	}
+	return "desc"
 }
 
 // formatSize 格式化文件大小为人类可读格式

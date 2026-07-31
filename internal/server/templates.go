@@ -6,10 +6,14 @@ import (
 )
 
 type TemplateData struct {
-	Dir       string
-	Files     []FileInfo
-	SortField string
-	SortOrder string
+	CurrentPath string
+	ParentURL   string
+	Breadcrumbs []Breadcrumb
+	Files       []FileInfo
+	SortField   string
+	SortOrder   string
+	SizeSortURL string
+	TimeSortURL string
 }
 
 const indexHTML = `<!DOCTYPE html>
@@ -80,10 +84,30 @@ const indexHTML = `<!DOCTYPE html>
             color: var(--text-strong);
         }
         .path {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0.35rem;
             color: var(--text-muted);
             font-size: 0.9rem;
             margin-bottom: 1.5rem;
         }
+        .path a {
+            color: var(--link);
+            text-decoration: none;
+        }
+        .path a:hover { text-decoration: underline; }
+        .path-separator { color: var(--text-light); }
+        .parent-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.25rem;
+            margin-bottom: 0.75rem;
+            color: var(--link);
+            font-size: 0.9rem;
+            text-decoration: none;
+        }
+        .parent-link:hover { text-decoration: underline; }
         .file-list {
             background: var(--card-bg);
             border-radius: 8px;
@@ -224,7 +248,13 @@ const indexHTML = `<!DOCTYPE html>
 <body>
     <div class="container">
         <h1>qs - 文件共享</h1>
-        <p class="path">{{.Dir}}</p>
+        <nav class="path" aria-label="当前路径">
+            {{range $index, $item := .Breadcrumbs}}
+                {{if $index}}<span class="path-separator">/</span>{{end}}
+                {{if $item.IsCurrent}}<span>{{$item.Name}}</span>{{else}}<a href="{{$item.URL}}">{{$item.Name}}</a>{{end}}
+            {{end}}
+        </nav>
+        {{if .ParentURL}}<a class="parent-link" href="{{.ParentURL}}">← 返回上级目录</a>{{end}}
         <div class="toolbar">
             <div class="search-box">
                 <span class="search-icon">🔍</span>
@@ -240,12 +270,12 @@ const indexHTML = `<!DOCTYPE html>
             <div class="file-header">
                 <span>文件名</span>
                 <span>
-                    <a href="?sort=size&amp;order={{if eq $.SortField "size"}}{{reverseOrder $.SortOrder}}{{else}}desc{{end}}" class="sort-link{{if eq $.SortField "size"}} active{{end}}">
+                    <a href="{{.SizeSortURL}}" class="sort-link{{if eq $.SortField "size"}} active{{end}}">
                         大小{{if eq $.SortField "size"}}{{if eq $.SortOrder "desc"}} ▼{{else}} ▲{{end}}{{end}}
                     </a>
                 </span>
                 <span>
-                    <a href="?sort=time&amp;order={{if eq $.SortField "time"}}{{reverseOrder $.SortOrder}}{{else}}desc{{end}}" class="sort-link{{if eq $.SortField "time"}} active{{end}}">
+                    <a href="{{.TimeSortURL}}" class="sort-link{{if eq $.SortField "time"}} active{{end}}">
                         修改时间{{if eq $.SortField "time"}}{{if eq $.SortOrder "desc"}} ▼{{else}} ▲{{end}}{{end}}
                     </a>
                 </span>
@@ -254,12 +284,12 @@ const indexHTML = `<!DOCTYPE html>
             <div class="file-item">
                 <span class="file-name">
                     {{if .IsDir}}
-                    <span class="folder">
+                    <a class="folder" href="{{.URL}}">
                         <svg class="file-icon" viewBox="0 0 24 24" fill="none" stroke="#fbbc04" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6z"/></svg>
                         {{.Name}}
-                    </span>
+                    </a>
                     {{else}}
-                    <a href="/download?file={{.Name}}">
+                    <a href="{{.URL}}">
                         <svg class="file-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6z"/><path d="M14 2v6h6"/></svg>
                         {{.Name}}
                     </a>
@@ -371,16 +401,11 @@ const indexHTML = `<!DOCTYPE html>
 </body>
 </html>`
 
-var tmpl = template.Must(template.New("index").Funcs(template.FuncMap{
-	"reverseOrder": func(order string) string {
-		if order == "asc" {
-			return "desc"
-		}
-		return "asc"
-	},
-}).Parse(indexHTML))
+var tmpl = template.Must(template.New("index").Parse(indexHTML))
 
 func renderIndex(w http.ResponseWriter, data TemplateData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	tmpl.Execute(w, data)
+	if err := tmpl.Execute(w, data); err != nil {
+		http.Error(w, "Failed to render page", http.StatusInternalServerError)
+	}
 }
